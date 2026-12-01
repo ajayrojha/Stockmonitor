@@ -60,8 +60,30 @@ export async function fetchCnbcQuotes(symbols: string[]): Promise<Record<string,
   return out;
 }
 
+const etParts = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+const etDayAndMinute = (ms: number) => {
+  const p = Object.fromEntries(etParts.formatToParts(new Date(ms)).map(x => [x.type, x.value]));
+  return { day: `${p.year}-${p.month}-${p.day}`, minute: Number(p.hour) * 60 + Number(p.minute) };
+};
+
 /**
- * Today's 1-minute bars for a CNBC symbol (e.g. ".SPX"), oldest first.
+ * Keep only the most recent session's regular-hours bars (9:30–16:00 ET).
+ * CNBC's "1D" chart also returns the previous session and after-hours
+ * prints, which would otherwise leak into the indicators.
+ */
+export function latestRegularSession<T extends { time: number }>(bars: T[]): T[] {
+  const regular = bars.filter(b => { const { minute } = etDayAndMinute(b.time); return minute >= 570 && minute < 960; });
+  if (regular.length === 0) return [];
+  const lastDay = etDayAndMinute(regular[regular.length - 1].time).day;
+  return regular.filter(b => etDayAndMinute(b.time).day === lastDay);
+}
+
+/**
+ * 1-minute bars for a CNBC symbol (e.g. ".SPX"), oldest first. NOTE: spans
+ * the previous session + after-hours too — use latestRegularSession().
  * Verified identical to Yahoo's ^GSPC 1m closes; CNBC omits the bar still in
  * progress, so the latest bar is the last *completed* minute.
  */

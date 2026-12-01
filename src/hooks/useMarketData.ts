@@ -1,7 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { subscribeTicks, onStreamStatus, type StreamStatus, type PriceTick } from '../lib/yahooStream';
 import { fetchJsonViaProxy, reportStaleProxy } from '../lib/proxyFetch';
-import { fetchCnbcQuotes, fetchCnbcIntraday } from '../lib/cnbcQuotes';
+import { fetchCnbcQuotes, fetchCnbcIntraday, latestRegularSession } from '../lib/cnbcQuotes';
+import { computeEngines, type Signal, type TechnicalDetails } from '../lib/engines';
+
+export type { Signal, SignalType, TechnicalDetails } from '../lib/engines';
 
 export interface MarketData {
   price: number;
@@ -13,45 +16,6 @@ export interface MarketData {
   changePercent: number;
   timestamp: string;
   time: number; // Epoch for filtering
-}
-
-export type SignalType = 'BUY_CALL' | 'BUY_PUT' | 'HOLD';
-
-export interface Signal {
-  engine: string;
-  type: SignalType;
-  strength: number; // 0 to 100
-  prediction: string;
-}
-
-export interface TechnicalDetails {
-  type: SignalType;
-  strength: number;
-  prediction: string;
-  rsi: {
-    value: number;
-    status: 'OVERSOLD' | 'OVERBOUGHT' | 'NEUTRAL';
-  };
-  macd: {
-    macdLine: number;
-    signalLine: number;
-    status: 'BULLISH_CROSS' | 'BEARISH_CROSS' | 'NEUTRAL';
-  };
-  bollingerBands: {
-    upper: number;
-    lower: number;
-    percentB: number;
-    status: string;
-  };
-  stochastic: {
-    value: number;
-    status: 'OVERSOLD' | 'OVERBOUGHT' | 'NEUTRAL';
-  };
-  emaCross: {
-    ema20: number;
-    ema50: number;
-    status: 'GOLDEN_ALIGNMENT' | 'BEARISH_ALIGNMENT' | 'NEUTRAL';
-  };
 }
 
 export interface PredictionSuite {
@@ -88,7 +52,7 @@ const saveForToday = (key: string, value: number) => {
 
 // Last good ^GSPC 1m chart response, shown instantly on the next page load
 // (labelled stale by its age) while fresh data comes in via the proxies.
-const CHART_CACHE_KEY = 'gspcChartCache';
+const CHART_CACHE_KEY = 'gspcChartCache.v2'; // v2: session-filtered CNBC bars
 const CHART_CACHE_MAX_AGE_MS = 4 * 24 * 60 * 60 * 1000; // covers a long weekend
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const loadChartCache = (): { savedAt: number; result: any } | null => {
@@ -108,7 +72,8 @@ const saveChartCache = (result: any) => {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const fetchGspcChart = async (): Promise<{ result: any; viaProxy: boolean }> => {
   try {
-    const [bars, quotes] = await Promise.all([fetchCnbcIntraday('.SPX'), fetchCnbcQuotes(['.SPX'])]);
+    const [allBars, quotes] = await Promise.all([fetchCnbcIntraday('.SPX'), fetchCnbcQuotes(['.SPX'])]);
+    const bars = latestRegularSession(allBars);
     const prev = quotes['.SPX']?.previousClose;
     if (bars.length === 0 || !(prev > 0)) throw new Error('CNBC returned no bars');
     const last = bars[bars.length - 1];
@@ -151,6 +116,9 @@ export const useMarketData = () => {
   // actual intra-bar high/low/open/close spread, so it's the only series
   // that renders as real candles (wicks + bodies) rather than flat dashes.
   const [barHistory, setBarHistory] = useState<MarketData[]>([]);
+  // Every *completed* 1m bar of the session — input to the verdict
+  // accuracy tracker, which replays the verdict minute by minute.
+  const [dayBars, setDayBars] = useState<MarketData[]>([]);
   const [currentPrice, setCurrentPrice] = useState<number>(0);
   const [signals, setSignals] = useState<Signal[]>([
     { engine: 'Trend Regression Engine (10m)', type: 'HOLD', strength: 0, prediction: 'Initializing...' },
@@ -197,34 +165,6 @@ export const useMarketData = () => {
   // newer one that already landed.
   const requestSeq = useRef(0);
   const latestAppliedSeq = useRef(0);
-
-  // Helper EMA Function
-  const getEMA = (data: number[], period: number) => {
-    if (data.length === 0) return 0;
-    const k = 2 / (period + 1);
-    let ema = data[0];
-    for (let i = 1; i < data.length; i++) {
-      ema = data[i] * k + ema * (1 - k);
-    }
-    return ema;
-  };
-
-  // Helper Linear Regression function
-  const getRegressionSlope = (data: number[]) => {
-    const N = data.length;
-    if (N < 2) return 0;
-    let sumX = 0;
-    let sumY = 0;
-    let sumXY = 0;
-    let sumXX = 0;
-    for (let i = 0; i < N; i++) {
-      sumX += i;
-      sumY += data[i];
-      sumXY += i * data[i];
-      sumXX += i * i;
-    }
-    return (N * sumXY - sumX * sumY) / (N * sumXX - sumX * sumX);
-  };
 
   // Chart shows only the trailing 10 minutes of bars, re-windowed on every push.
   const CHART_WINDOW_MS = 10 * 60 * 1000;
@@ -495,177 +435,27 @@ export const useMarketData = () => {
         return [...restBars, ...newerStreamBars];
       });
       
+      // Completed bars only: a bar is final once a later bar exists or the
+      // last trade is past its minute (CNBC never includes the open bar;
+      // Yahoo does). Only re-set when it changes to avoid replay churn.
+      const lastTradeMs = (result.meta.regularMarketTime ?? 0) * 1000;
+      const completed = newHistory.filter((b, i) => i < newHistory.length - 1 || b.time + 60000 <= lastTradeMs);
+      setDayBars(prev => {
+        const a = prev[prev.length - 1], b = completed[completed.length - 1];
+        return prev.length === completed.length && a?.time === b?.time && a?.close === b?.close ? prev : completed;
+      });
+
       // Calculate all metrics based on the real history, with the live
       // stream price (if any) as the most recent value.
       const livePrice = streamLive && livePriceRef.current ? livePriceRef.current : latestPrice;
-      const prices = newHistory.map(h => h.price);
+      const rawPrices = newHistory.map(h => h.price);
+      const prices = rawPrices.slice();
       if (livePrice !== latestPrice) prices[prices.length - 1] = livePrice;
-      const currentPriceBB = livePrice;
-      
-      // 1. Moving Average / Linear Regression Engine
-      const slope = getRegressionSlope(prices);
-      const pctSlope = latestPrice > 0 ? (slope / latestPrice) * 100 : 0;
-      const regressionType: SignalType = pctSlope > 0.0003 ? 'BUY_CALL' : pctSlope < -0.0003 ? 'BUY_PUT' : 'HOLD';
-      const regressionStrength = Math.min(100, Math.max(55, Math.round(50 + Math.abs(pctSlope) * 3000)));
-      const regressionSignal: Signal = {
-        engine: 'Trend Regression Engine (10m)',
-        type: regressionType,
-        strength: regressionType === 'HOLD' ? 50 : regressionStrength,
-        prediction: regressionType === 'BUY_CALL' ? 'Positive linear price trajectory projected' :
-                    regressionType === 'BUY_PUT' ? 'Negative linear price trajectory projected' :
-                    'Neutral flat price projection'
-      };
-
-      // 2. EMA Trend Engine (10 vs 30 crossover)
-      const ema10 = getEMA(prices, 10);
-      const ema30 = getEMA(prices, 30);
-      const emaDiff = ema10 - ema30;
-      const pctEmaDiff = ema30 > 0 ? ((ema10 - ema30) / ema30) * 100 : 0;
-      const emaType: SignalType = pctEmaDiff > 0.001 ? 'BUY_CALL' : pctEmaDiff < -0.001 ? 'BUY_PUT' : 'HOLD';
-      const emaStrength = Math.min(100, Math.max(55, Math.round(50 + Math.abs(pctEmaDiff) * 5000)));
-      const emaTrendSignal: Signal = {
-        engine: 'EMA Trend Engine (10m)',
-        type: emaType,
-        strength: emaType === 'HOLD' ? 50 : emaStrength,
-        prediction: emaType === 'BUY_CALL' ? 'EMA crossover signals bullish acceleration' :
-                    emaType === 'BUY_PUT' ? 'EMA crossover signals bearish deceleration' :
-                    'EMA lines converged, trend is flat'
-      };
-
-      // 3. Technical Oscillators calculation
-      // RSI (14)
-      const gains = newHistory.slice(-14).reduce((acc, val, i, arr) => i > 0 && val.price > arr[i-1].price ? acc + (val.price - arr[i-1].price) : acc, 0);
-      const losses = newHistory.slice(-14).reduce((acc, val, i, arr) => i > 0 && val.price < arr[i-1].price ? acc + Math.abs(val.price - arr[i-1].price) : acc, 0);
-      const rs = losses === 0 ? 100 : gains / losses;
-      const rsiVal = Math.round(100 - (100 / (1 + rs)));
-      const rsiStatus = rsiVal < 35 ? 'OVERSOLD' : rsiVal > 65 ? 'OVERBOUGHT' : 'NEUTRAL';
-
-      // MACD (12, 26, 9)
-      const macdValues: number[] = [];
-      for (let idx = Math.min(26, prices.length); idx <= prices.length; idx++) {
-        const subPrices = prices.slice(0, idx);
-        const ema12 = getEMA(subPrices, 12);
-        const ema26 = getEMA(subPrices, 26);
-        macdValues.push(ema12 - ema26);
-      }
-      const macdLine = macdValues.length > 0 ? macdValues[macdValues.length - 1] : 0;
-      const signalLine = macdValues.length > 9 ? getEMA(macdValues, 9) : macdLine * 0.92;
-      const macdStatus = macdLine > signalLine ? 'BULLISH_CROSS' : 'BEARISH_CROSS';
-
-      // Bollinger Bands (20, 2)
-      const slice20 = prices.slice(-20);
-      const sma20 = slice20.reduce((a, b) => a + b, 0) / (slice20.length || 1);
-      const variance = slice20.reduce((a, b) => a + Math.pow(b - sma20, 2), 0) / (slice20.length || 1);
-      const sd = Math.sqrt(variance);
-      const bbUpper = sma20 + 2 * sd;
-      const bbLower = sma20 - 2 * sd;
-      const percentB = bbUpper === bbLower ? 50 : Math.round(((currentPriceBB - bbLower) / (bbUpper - bbLower)) * 100);
-      const bbStatus = percentB > 95 ? 'Price At Upper Band' : percentB < 5 ? 'Price At Lower Band' : 'Price Inside Bands';
-
-      // Stochastic (14)
-      const slice14 = prices.slice(-14);
-      const high14 = slice14.length > 0 ? Math.max(...slice14) : currentPriceBB;
-      const low14 = slice14.length > 0 ? Math.min(...slice14) : currentPriceBB;
-      const stochK = high14 === low14 ? 50 : Math.round(((currentPriceBB - low14) / (high14 - low14)) * 100);
-      const stochStatus = stochK < 20 ? 'OVERSOLD' : stochK > 80 ? 'OVERBOUGHT' : 'NEUTRAL';
-
-      // Statistical Momentum Engine Signal (Trend-aware Momentum & Oscillators)
-      const isBullishTrend = ema10 > ema30 || pctSlope > 0;
-      let stochType: SignalType = 'HOLD';
-      let stochStrength = 50;
-      let stochPrediction = 'Oscillators in neutral zone';
-
-      if (isBullishTrend) {
-        if (rsiVal < 35 || stochK < 20) {
-          stochType = 'BUY_CALL';
-          stochStrength = 90;
-          stochPrediction = 'Oversold level in bull trend indicates prime reentry';
-        } else if (rsiVal > 48 || stochK > 45) {
-          stochType = 'BUY_CALL';
-          stochStrength = Math.min(95, Math.max(60, Math.round((rsiVal + stochK) / 1.5)));
-          stochPrediction = 'Strong bullish momentum expansion detected';
-        }
-      } else {
-        if (rsiVal > 65 || stochK > 80) {
-          stochType = 'BUY_PUT';
-          stochStrength = 90;
-          stochPrediction = 'Overbought level in bear trend indicates shorting opportunity';
-        } else if (rsiVal < 52 || stochK < 55) {
-          stochType = 'BUY_PUT';
-          stochStrength = Math.min(95, Math.max(60, Math.round(100 - (rsiVal + stochK) / 2)));
-          stochPrediction = 'Strong bearish momentum expansion detected';
-        }
-      }
-
-      const statisticalMomentumSignal: Signal = {
-        engine: 'Statistical Momentum Engine (10m)',
-        type: stochType,
-        strength: stochStrength,
-        prediction: stochPrediction
-      };
-
-      setSignals([regressionSignal, emaTrendSignal, statisticalMomentumSignal]);
-
-      // Composite Scoring Model (Trend-focused with Momentum confirmation)
-      let score = 0;
-
-      // Primary Trend Drivers
-      if (ema10 > ema30) score += 2;
-      else score -= 2;
-
-      if (pctSlope > 0.0003) score += 2;
-      else if (pctSlope < -0.0003) score -= 2;
-
-      if (macdStatus === 'BULLISH_CROSS') score += 1.5;
-      else score -= 1.5;
-
-      if (latestPrice > ema10) score += 1;
-      else score -= 1;
-
-      // Momentum Confirmation / Context
-      if (score > 0) {
-        if (rsiVal > 50) score += 1;
-        if (stochK > 50) score += 1;
-        if (percentB > 50) score += 0.5;
-        if (rsiVal < 35 && stochK < 20) score += 1.5; // Bullish dip
-      } else if (score < 0) {
-        if (rsiVal < 50) score -= 1;
-        if (stochK < 50) score -= 1;
-        if (percentB < 50) score -= 0.5;
-        if (rsiVal > 65 && stochK > 80) score -= 1.5; // Bearish pull
-      }
-
-      const techType: SignalType = score >= 1.5 ? 'BUY_CALL' : score <= -1.5 ? 'BUY_PUT' : 'HOLD';
-      const techStrengthVal = Math.min(100, Math.max(50, Math.round(50 + Math.abs(score) * 6)));
-      const techSignal: TechnicalDetails = {
-        type: techType,
-        strength: techStrengthVal,
-        prediction: techType === 'BUY_CALL' ? 'Technical indicators confirm active bullish trend' :
-                    techType === 'BUY_PUT' ? 'Technical indicators confirm active bearish distribution' :
-                    'Technical indicators are conflicting/neutral',
-        rsi: { value: rsiVal, status: rsiStatus },
-        macd: { macdLine, signalLine, status: macdStatus },
-        bollingerBands: { upper: bbUpper, lower: bbLower, percentB, status: bbStatus },
-        stochastic: { value: stochK, status: stochStatus },
-        emaCross: { ema20: ema10, ema50: ema30, status: ema10 > ema30 ? 'GOLDEN_ALIGNMENT' : 'BEARISH_ALIGNMENT' }
-      };
-
-      setTechnicalDetails(techSignal);
-
-      // 10-Minute Prediction Suite Calculations
-      const bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = score >= 1.5 ? 'BULLISH' : score <= -1.5 ? 'BEARISH' : 'NEUTRAL';
-      const confidenceVal = Math.min(100, Math.max(50, Math.round(50 + Math.abs(score) * 6)));
-      const target = latestPrice + (slope * 10);
-
+      const { signals: engineSignals, technical, suite } = computeEngines(prices, rawPrices, latestPrice);
+      setSignals(engineSignals);
+      setTechnicalDetails(technical);
       setPredictionSuite({
-        projectedTarget: target,
-        regressionSlope: slope,
-        emaVelocity: emaDiff,
-        confidence: confidenceVal,
-        expectedRange: { upper: bbUpper, lower: bbLower },
-        directionalBias: bias,
-        rsi: rsiVal,
-        stochK: stochK,
+        ...suite,
         loading: false,
         lastUpdated: cachedAt || Date.now(),
       });
@@ -709,5 +499,5 @@ export const useMarketData = () => {
     return () => { cancelled = true; clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); };
   }, [fetchRealData, processResult]);
 
-  return { currentPrice, history, barHistory, signals, technicalDetails, predictionSuite, streamStatus, lastTickAt };
+  return { currentPrice, history, barHistory, dayBars, signals, technicalDetails, predictionSuite, streamStatus, lastTickAt };
 };

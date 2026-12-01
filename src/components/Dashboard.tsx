@@ -4,10 +4,12 @@ import { PriceChart } from './PriceChart';
 import { Activity, BarChart3, Clock, Zap, ArrowUpRight, ArrowDownRight, RefreshCw, TrendingUp, TrendingDown, Minus } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { NewsSection } from './NewsSection';
+import { VerdictAccuracy } from './VerdictAccuracy';
+import { computeConsensus } from '../lib/engines';
 import { useState, useEffect } from 'react';
 
 export const Dashboard = () => {
-  const { currentPrice, history, barHistory, signals, technicalDetails, predictionSuite, streamStatus, lastTickAt } = useMarketData();
+  const { currentPrice, history, barHistory, dayBars, signals, technicalDetails, predictionSuite, streamStatus, lastTickAt } = useMarketData();
   
   // Real market data sentiment hooks
   const indicators = useMarketIndicators();
@@ -40,20 +42,10 @@ export const Dashboard = () => {
   // Only 4 distinct signals feed the vote now, and the Predictor Suite badge
   // is driven off this same `consensus` value, so the two panels can't
   // contradict each other anymore.
-  const regressionSignal = signals.find(s => s.engine.includes('Regression')) || { engine: 'Regression', type: 'HOLD' };
-  const emaSignal = signals.find(s => s.engine.includes('EMA')) || { engine: 'EMA Trend', type: 'HOLD' };
-  const momentumSignal = signals.find(s => s.engine.includes('Momentum')) || { engine: 'Momentum', type: 'HOLD' };
-
-  const allSignals = [
-    regressionSignal,
-    emaSignal,
-    momentumSignal,
-    { engine: 'Technical', type: technicalDetails.type }
-  ];
-
-  const callCount = allSignals.filter(s => s.type === 'BUY_CALL').length;
-  const putCount = allSignals.filter(s => s.type === 'BUY_PUT').length;
-  const consensus = callCount > putCount ? 'BULLISH' : putCount > callCount ? 'BEARISH' : 'NEUTRAL';
+  // Shared with the verdict-accuracy replay (src/lib/engines.ts) so the
+  // banner and the accuracy chart can never disagree on what the verdict was.
+  const { consensus, callCount, putCount, allSignals } = computeConsensus(signals, technicalDetails.type);
+  const regressionSignal = signals.find(s => s.engine.includes('Regression')) || { engine: 'Regression', type: 'HOLD' as const, strength: 0, prediction: '' };
 
   // Predictor Suite panel badge shares this same consensus value (see note
   // above) instead of re-deriving its own from predictionSuite.directionalBias.
@@ -276,6 +268,11 @@ export const Dashboard = () => {
             {todaySentimentReason}
           </p>
         )}
+      </div>
+
+      {/* Verdict accuracy — replays today's verdict minute by minute vs the next minute's move */}
+      <div style={{ marginBottom: isMobile ? '1.5rem' : '3rem' }}>
+        <VerdictAccuracy dayBars={dayBars} isMobile={isMobile} />
       </div>
 
       {/* 1. Recommendations / AI Engines (Top Section) */}
