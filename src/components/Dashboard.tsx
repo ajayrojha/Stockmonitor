@@ -92,6 +92,18 @@ export const Dashboard = () => {
   const actionLabel = !hasVerdictData ? 'WAITING FOR DATA' : consensus === 'BULLISH' ? 'BUY CALL' : consensus === 'BEARISH' ? 'BUY PUT' : 'NO TRADE';
   const VerdictIcon = consensus === 'BULLISH' ? TrendingUp : consensus === 'BEARISH' ? TrendingDown : Minus;
 
+  // Mirror the verdict into the browser tab title so it can be read from other tabs.
+  useEffect(() => {
+    let title = 'Verdict';
+    if (hasVerdictData) {
+      const dot = consensus === 'BULLISH' ? '🟢' : consensus === 'BEARISH' ? '🔴' : '⚪';
+      const votes = consensus === 'NEUTRAL' ? '' : ` ${agreeCount}/${allSignals.length}`;
+      const price = currentPrice > 0 ? ` · ${currentPrice.toLocaleString('en-US', { maximumFractionDigits: 0 })}` : '';
+      title = `${isDataStale ? '⏸ ' : dot + ' '}${actionLabel}${votes}${price}`;
+    }
+    document.title = title;
+  }, [hasVerdictData, consensus, agreeCount, allSignals.length, currentPrice, isDataStale, actionLabel]);
+
   return (
     <div className="container" style={{ paddingBottom: isMobile ? '2rem' : '5rem' }}>
       <header style={{
